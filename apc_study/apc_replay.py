@@ -211,14 +211,20 @@ def make_room(fits, running: dict, schedule: Schedule, finish, now: float) -> No
 
 
 def replay(
-    rows: list[dict], num_blocks: int, schedule: Schedule, hints=None
+    rows: list[dict],
+    num_blocks: int,
+    schedule: Schedule,
+    hints=None,
+    hint_at_admit: bool = False,
 ) -> list[int]:
     """Return the cached prompt tokens of every request, in order.
 
     Each request prefills its prompt and decodes its output when admitted,
     and frees its blocks when it finishes. `hints(i)`, if given, returns
     (scope, directives) applied to request i just before it frees, as
-    #38514's completion hook does, on a clock set to the event times.
+    #38514's completion hook does, on a clock set to the event times. With
+    `hint_at_admit` they apply once the request holds its blocks instead, so
+    a TTL runs from admission.
     """
     # ponytail: the whole output is decoded at admission and service time
     # comes from the schedule, not the real scheduler's steps.
@@ -234,10 +240,14 @@ def replay(
         clock = SimpleNamespace(now=0.0)
         block_pool.time = queue.time = SimpleNamespace(monotonic=lambda: clock.now)
 
-    def finish(i: int, now: float) -> None:
+    def apply_hint(i: int, now: float) -> None:
         if hints is not None and (hint := hints(i)) is not None:
             clock.now = now
             manager.apply_priority_directives(running[i], hint[1], hint[0])
+
+    def finish(i: int, now: float) -> None:
+        if not hint_at_admit:
+            apply_hint(i, now)
         manager.free(running.pop(i))
 
     def allocate(req: Request, now: float, *args) -> None:
@@ -260,6 +270,8 @@ def replay(
         allocate(req, now, len(r["output"]))
         hits[i] = n_hit
         running[i] = req
+        if hint_at_admit:
+            apply_hint(i, now)
 
     drive(rows, schedule, admit, finish, running)
     return hits

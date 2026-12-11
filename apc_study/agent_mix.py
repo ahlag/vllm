@@ -177,16 +177,23 @@ def main() -> None:
     ap.add_argument("--pools", type=int, nargs="+", default=list(POOLS))
     ap.add_argument("--sessions", type=int, default=9)
     ap.add_argument("--max-running", type=int, default=6)
-    ap.add_argument("--window", type=float, default=300.0)
+    ap.add_argument("--window", type=float, default=480.0)
     ap.add_argument("--one-shot-mean", type=float, default=20.0)
     ap.add_argument("--wait-mix", default="long")
     ap.add_argument("--prefill-tps", type=float, default=20_000.0)
     ap.add_argument("--decode-tps", type=float, default=40.0)
+    ap.add_argument(
+        "--hint-at",
+        choices=("completion", "admission"),
+        default="completion",
+        help="when a hold is applied, which is when its TTL starts",
+    )
     args = ap.parse_args()
     sys.path.insert(0, str(args.wait_hint_kv))
     from tools.benchmarking.pr_agent_mix import advice_for_turn, agent_mix_schedule
 
     init_none_hash(sha256)
+    early = args.hint_at == "admission"
     arms = ("lru", "priority", "priority-1d", "belady")
     print(
         "recomputed share of reusable prefix, returning turns of hinting "
@@ -216,10 +223,10 @@ def main() -> None:
             hits = {
                 "lru": replay(rows, n, events),
                 "priority": replay(
-                    rows, n, events, make_hints(rows, advice_for_turn, None)
+                    rows, n, events, make_hints(rows, advice_for_turn, None), early
                 ),
                 "priority-1d": replay(
-                    rows, n, events, make_hints(rows, advice_for_turn, 86_410)
+                    rows, n, events, make_hints(rows, advice_for_turn, 86_410), early
                 ),
             }
             chains, _ = block_chains(rows)
