@@ -21,16 +21,14 @@ tokens hit the cache, against a cache that never evicts.
 import argparse
 import json
 import random
-import sys
 from bisect import bisect_right
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from heapq import heappop, heappush
 from math import lcm
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests.v1.core.utils import new_kv_cache_group  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
 from vllm.utils.hashing import sha256  # noqa: E402
@@ -185,40 +183,85 @@ def make_request(rid: str, tokens: list[int]) -> Request:
     )
 
 
-def replay(rows: list[dict], num_blocks: int, in_flight: int) -> list[int]:
+Schedule = int | list[tuple[float, int]]
+
+
+def drive(rows: list[dict], schedule: Schedule, admit, finish, running: dict):
+    """Run requests in `rows` order. An int schedule is a FIFO window: each
+    request stays resident while the next `schedule - 1` are admitted. A
+    list is timed events: (time, i) admits request i, (time, ~i) finishes
+    it; requests must be admitted in index order."""
+    if isinstance(schedule, int):
+        for i in range(len(rows)):
+            admit(i, rows[i]["t"])
+            if len(running) >= schedule:
+                finish(next(iter(running)), rows[i]["t"])
+    else:
+        for t, e in schedule:
+            admit(e, t) if e >= 0 else finish(~e, t)
+
+
+def make_room(fits, running: dict, schedule: Schedule, finish, now: float) -> None:
+    # A FIFO window frees its oldest request until the new one fits. A timed
+    # schedule admitted it only if it fits, so running short is a model bug.
+    while not fits():
+        if not running or not isinstance(schedule, int):
+            raise SystemExit("cache too small for the running requests")
+        finish(next(iter(running)), now)
+
+
+def replay(
+    rows: list[dict], num_blocks: int, schedule: Schedule, hints=None
+) -> list[int]:
     """Return the cached prompt tokens of every request, in order.
 
-    Each request prefills its prompt, decodes its output, stays resident while
-    the next `in_flight - 1` requests are admitted, then frees. Blocks that
-    are free but still hashed are what LRU evicts from.
+    Each request prefills its prompt and decodes its output when admitted,
+    and frees its blocks when it finishes. `hints(i)`, if given, returns
+    (scope, directives) applied to request i just before it frees, as
+    #38514's completion hook does, on a clock set to the event times.
     """
-    # ponytail: FIFO completion with a fixed concurrency window and the whole
-    # output decoded in one step, not the real scheduler's timing; swap in the
-    # native simulator (#47922) if it lands.
+    # ponytail: the whole output is decoded at admission and service time
+    # comes from the schedule, not the real scheduler's steps.
     manager = make_manager(num_blocks)
-    running: deque[Request] = deque()
+    running: dict[int, Request] = {}
+    if hints is not None:
+        from types import SimpleNamespace
 
-    def allocate(req: Request, *args) -> None:
-        while manager.allocate_slots(req, *args) is None:
-            if not running:
-                raise SystemExit(
-                    f"cache of {num_blocks} blocks cannot hold "
-                    f"one {req.num_tokens}-token request"
-                )
-            manager.free(running.popleft())
+        import vllm.v1.core.priority_eviction_queue as queue
 
-    hits = []
-    for i, r in enumerate(rows):
+        import vllm.v1.core.block_pool as block_pool
+
+        clock = SimpleNamespace(now=0.0)
+        block_pool.time = queue.time = SimpleNamespace(monotonic=lambda: clock.now)
+
+    def finish(i: int, now: float) -> None:
+        if hints is not None and (hint := hints(i)) is not None:
+            clock.now = now
+            manager.apply_priority_directives(running[i], hint[1], hint[0])
+        manager.free(running.pop(i))
+
+    def allocate(req: Request, now: float, *args) -> None:
+        def fits() -> bool:
+            return manager.allocate_slots(req, *args) is not None
+
+        make_room(fits, running, schedule, finish, now)
+
+    hits = [0] * len(rows)
+
+    def admit(i: int, now: float) -> None:
+        if hints is not None:
+            clock.now = now
+        r = rows[i]
         req = make_request(str(i), r["prompt"])
         computed, n_hit, _ = manager.get_computed_blocks(req)
-        allocate(req, len(r["prompt"]) - n_hit, n_hit, computed)
+        allocate(req, now, len(r["prompt"]) - n_hit, n_hit, computed)
         req.num_computed_tokens = len(r["prompt"])
         req.append_output_token_ids(r["output"])
-        allocate(req, len(r["output"]))
-        hits.append(n_hit)
-        running.append(req)
-        if len(running) >= in_flight:
-            manager.free(running.popleft())
+        allocate(req, now, len(r["output"]))
+        hits[i] = n_hit
+        running[i] = req
+
+    drive(rows, schedule, admit, finish, running)
     return hits
 
 
@@ -240,7 +283,7 @@ def simulate(
     rows: list[dict],
     chains: list[list[int]],
     num_blocks: int,
-    in_flight: int,
+    schedule: Schedule,
     policy: str,
 ) -> list[int]:
     """`replay` on a model of vLLM's BlockPool, so the eviction choice can
@@ -323,22 +366,33 @@ def simulate(
                 else:
                     push(s, now)
 
-    def make_room(n: int, hit_slots: list[int], now: int) -> None:
-        # Mirrors `allocate` in `replay`: free the oldest running request
-        # until the new blocks, plus hits sitting in the free pool, fit.
-        while n + sum(ref[s] == 0 for s in hit_slots) > n_free():
-            if not running:
-                raise SystemExit(f"cache of {num_blocks} blocks too small")
-            free(running.popleft(), now)
+    def room(n: int, hit_slots: list[int], i: int) -> None:
+        # As `allocate` in `replay`: the new blocks, plus hits sitting in the
+        # free pool, must fit.
+        make_room(
+            lambda: n + sum(ref[s] == 0 for s in hit_slots) <= n_free(),
+            running,
+            schedule,
+            lambda j, _: finish(j, i),
+            0.0,
+        )
+
+    def finish(j: int, now: int) -> None:
+        free(running.pop(j), now)
 
     def store(slots: list[int], chain: list[int], lo: int, hi: int) -> None:
         for k in range(lo, hi):
             holder[slots[k]] = chain[k]
             cached.setdefault(chain[k], {})[slots[k]] = None
 
-    running: deque[list[int]] = deque()
-    hits = []
-    for i, (r, chain) in enumerate(zip(rows, chains)):
+    running: dict[int, list[int]] = {}
+    hits = [0] * len(rows)
+
+    latest = [-1]
+
+    def admit(i: int, _now: float) -> None:
+        latest[0] = i
+        r, chain = rows[i], chains[i]
         k = 0
         while k < hit_len[i] and chain[k] in cached:
             k += 1
@@ -350,7 +404,7 @@ def simulate(
                         push(s, i)
         n_prompt, n_total = len(r["prompt"]), len(r["prompt"]) + len(r["output"])
         n_new = -(-n_prompt // BLOCK) - k
-        make_room(n_new, slots, i)
+        room(n_new, slots, i)
         for s in slots:  # touch the hits before taking new blocks, as vLLM does
             if ref[s] == 0:
                 lru.pop(s, None)
@@ -361,13 +415,15 @@ def simulate(
         slots += take(n_new)
         store(slots, chain, k, n_prompt // BLOCK)
         n_new = -(-n_total // BLOCK) - len(slots)
-        make_room(n_new, [], i)
+        room(n_new, [], i)
         slots += take(n_new)
         store(slots, chain, n_prompt // BLOCK, n_total // BLOCK)
-        hits.append(k * BLOCK)
-        running.append(slots)
-        if len(running) >= in_flight:
-            free(running.popleft(), i)
+        hits[i] = k * BLOCK
+        running[i] = slots
+
+    # Belady's clock is the admission index: a finish after admitting request
+    # i happens "at" i, so blocks it frees are next used after i.
+    drive(rows, schedule, admit, lambda j, _: finish(j, latest[0]), running)
     return hits
 
 
